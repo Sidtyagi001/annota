@@ -57,10 +57,16 @@ from annota.core.settings import AppSettings
 from annota.core.undo import UndoCommand, UndoStack
 from annota.ui.canvas import AnnotationCanvas
 from annota.ui.command_palette import CommandPalette
+from annota.ui.dialogs import ExportFormatDialog, TimeMachineDialog
 from annota.ui.filmstrip import FilmstripBar
 from annota.ui.icons import make_icon, make_pixmap
 from annota.ui.inspector import InspectorPanel
+from annota.ui.modes.batch_mode import BatchModeWidget
+from annota.ui.modes.explorer_mode import ExplorerModeWidget
 from annota.ui.modes.home import HomeScreen
+from annota.ui.modes.qc_mode import QCModeWidget
+from annota.ui.modes.review_mode import ReviewModeWidget
+from annota.ui.modes.video_mode import VideoModeWidget
 from annota.ui.overlays import QuickTourDialog, ShortcutCheatSheet
 from annota.ui.theme import build_qss, build_tokens
 
@@ -334,18 +340,34 @@ class MainWindow(QMainWindow):
 
         self._register_mode("annotate", annotate_page)
 
-        # Placeholder widgets for modes (replaced/upgraded in M3-M5)
-        for key, title in [
-            ("review", "Review Grid"),
-            ("qc", "QC Engine"),
-            ("explorer", "Data Explorer"),
-            ("batch", "Batch Builder"),
-            ("video", "Video Studio"),
-        ]:
-            ph = QLabel(f"{title} — loading...")
-            ph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ph.setObjectName("Secondary")
-            self._register_mode(key, ph)
+        # 2: Review Mode
+        self.review_mode = ReviewModeWidget()
+        self.review_mode.open_in_annotate.connect(self._jump_to_rel_path)
+        self.review_mode.status_changed.connect(self._on_review_status_changed)
+        self._register_mode("review", self.review_mode)
+
+        # 3: QC Mode
+        self.qc_mode = QCModeWidget()
+        self.qc_mode.jump_to_image.connect(self._jump_to_rel_path)
+        self.qc_mode.report_updated.connect(self._on_qc_score_updated)
+        self.qc_mode.dataset_modified.connect(self._rescan_dataset)
+        self._register_mode("qc", self.qc_mode)
+
+        # 4: Data Explorer
+        self.explorer_mode = ExplorerModeWidget()
+        self.explorer_mode.open_in_annotate.connect(self._jump_to_rel_path)
+        self._register_mode("explorer", self.explorer_mode)
+
+        # 5: Batch Mode
+        self.batch_mode = BatchModeWidget()
+        self.batch_mode.dataset_modified.connect(self._rescan_dataset)
+        self._register_mode("batch", self.batch_mode)
+
+        # 6: Video & Dataset Cinema
+        self.video_mode = VideoModeWidget()
+        self.video_mode.jump_to_annotate.connect(self._jump_to_rel_path)
+        self.video_mode.flag_image.connect(lambda rel: self._on_review_status_changed(rel, "flagged"))
+        self._register_mode("video", self.video_mode)
 
         # --- Status Bar ---
         sb = QStatusBar()
@@ -433,6 +455,70 @@ class MainWindow(QMainWindow):
         if mode_key == "home":
             counts = self.index.summary_counts() if self.index else None
             self.home_screen.update_state(self.settings.recent_projects, counts, self._last_health_score)
+        elif mode_key == "review":
+            self.review_mode.set_context(self.entries, self.project_cfg)
+        elif mode_key == "qc":
+            self.qc_mode.set_context(self.dataset_root, self.entries, self.project_cfg, self.backups)
+        elif mode_key == "explorer":
+            self.explorer_mode.set_context(self.entries, self.project_cfg)
+            if self.entries:
+                self.explorer_mode.refresh()
+        elif mode_key == "batch":
+            self.batch_mode.set_context(self.dataset_root, self.backups)
+        elif mode_key == "video":
+            self.video_mode.set_context(self.entries)
+
+    def _jump_to_rel_path(self, rel_path: str, shape_uid: str = "") -> None:
+        for i, entry in enumerate(self.entries):
+            if entry.rel_path == rel_path:
+                self.load_image(i)
+                self.switch_mode("annotate")
+                if shape_uid:
+                    self.canvas.select_uids([shape_uid])
+                return
+
+    def _on_review_status_changed(self, rel_path: str, status_val: str) -> None:
+        try:
+            st = ImageStatus(status_val)
+        except ValueError:
+            return
+        for i, entry in enumerate(self.entries):
+            if entry.rel_path == rel_path:
+                entry.status = st
+                if self.index:
+                    self.index.set_status(rel_path, st)
+                self.filmstrip.refresh_entry(i)
+                break
+
+    def _on_qc_score_updated(self, score: int) -> None:
+        self._last_health_score = score
+        if self.index:
+            self.home_screen.update_state(self.settings.recent_projects, self.index.summary_counts(), score)
+
+    def _rescan_dataset(self) -> None:
+        if not self.dataset_root or not self.index:
+            return
+        self.entries = self.index.scan()
+        self.filmstrip.set_entries(self.entries, self.current_idx if self.current_idx >= 0 else 0)
+        if 0 <= self.current_idx < len(self.entries):
+            self.load_image(self.current_idx)
+        self.qc_mode.set_context(self.dataset_root, self.entries, self.project_cfg, self.backups)
+        self.review_mode.set_context(self.entries, self.project_cfg)
+
+    def open_time_machine(self) -> None:
+        if not self.backups or not self.dataset_root:
+            QMessageBox.information(self, "Time Machine", "Open a dataset folder first.")
+            return
+        dlg = TimeMachineDialog(self.backups, self.dataset_root, parent=self)
+        dlg.exec()
+        if dlg.restored:
+            self._rescan_dataset()
+
+    def open_export_dialog(self) -> None:
+        if not self.dataset_root:
+            QMessageBox.information(self, "Export", "Open a dataset folder first.")
+            return
+        ExportFormatDialog(self.dataset_root, parent=self).exec()
 
     def cycle_mode(self) -> None:
         keys = [k for k, _ in MODES]
@@ -906,6 +992,8 @@ class MainWindow(QMainWindow):
             ("Toggle Dark / Light Theme", "Ctrl+Shift+T", self.toggle_theme),
             ("Toggle Magnifier Loupe", "Z", lambda: self.btn_loupe.toggle()),
             ("Toggle Ghost Layer", "G", lambda: self.btn_ghost.toggle()),
+            ("Time Machine (Restore Backup)", "", self.open_time_machine),
+            ("Export Dataset (YOLO / COCO / VOC / CSV)", "", self.open_export_dialog),
             ("Fit Image to View", "0", self.canvas.fit_to_view),
             ("Keyboard Shortcut Cheat-Sheet", "?", lambda: ShortcutCheatSheet(self).exec()),
             ("Help & Quick Tour", "F1", lambda: QuickTourDialog(self).exec()),
