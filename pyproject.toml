@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "annota"
+version = "0.1.0"
+description = "ANNOTA — Offline-first desktop annotation & dataset-review studio for computer vision"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "ANNOTA Contributors" }
+]
+dependencies = [
+    "PySide6>=6.6.0",
+    "shapely>=2.0.0",
+    "numpy>=1.24.0",
+    "Pillow>=10.0.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+data = [
+    "pandas>=2.0.0",
+    "scikit-learn>=1.3.0",
+]
+video = [
+    "opencv-python-headless>=4.8.0",
+]
+ai = [
+    "onnxruntime>=1.16.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-qt>=4.2.0",
+    "pyinstaller>=6.0.0",
+]
+all = [
+    "annota[data,video,ai,dev]",
+]
+
+[project.scripts]
+annota = "annota.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
