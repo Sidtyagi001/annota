@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QGraphicsPixmapItem,
     QGraphicsScene,
     QGraphicsView,
+    QMenu,
 )
 
 from annota.core.geometry import find_snap_point, simplify_points
@@ -103,6 +104,7 @@ class AnnotationCanvas(QGraphicsView):
         self._pan_start = QPointF()
         self._dragging_shape = False
         self._dragging_vertex: Optional[tuple[str, int]] = None  # (uid, vertex_idx)
+        self._hovered_edge: Optional[tuple[str, int, float, float]] = None  # (uid, insert_idx, x, y)
         self._drag_last = QPointF()
         self._drag_modified = False
         self._rect_dragging = False
@@ -277,6 +279,69 @@ class AnnotationCanvas(QGraphicsView):
                     return (s.uid, idx)
         return None
 
+    def _hit_test_edge(self, scene_pos: QPointF) -> Optional[tuple[str, int, float, float]]:
+        """Find an edge on a selected polygon/linestrip near `scene_pos` for inserting a vertex."""
+        tol = 8.0 / max(0.25, self.current_zoom())
+        for s in reversed(self._shapes):
+            if not s.visible or s.locked or s.uid not in self._selected_uids:
+                continue
+            if s.shape_type not in ("polygon", "linestrip") or len(s.points) < 2:
+                continue
+            n = len(s.points)
+            closed = s.shape_type == "polygon"
+            limit = n if closed else n - 1
+            for i in range(limit):
+                x1, y1 = s.points[i]
+                x2, y2 = s.points[(i + 1) % n]
+                dx, dy = x2 - x1, y2 - y1
+                l2 = dx * dx + dy * dy
+                if l2 < 1e-6:
+                    continue
+                t = ((scene_pos.x() - x1) * dx + (scene_pos.y() - y1) * dy) / l2
+                # Keep away from exact endpoints (those are vertex hits)
+                if t < 0.08 or t > 0.92:
+                    continue
+                px, py = x1 + t * dx, y1 + t * dy
+                if math.hypot(px - scene_pos.x(), py - scene_pos.y()) <= tol:
+                    return (s.uid, i + 1, round(px, 2), round(py, 2))
+        return None
+
+    def add_point_to_selected(self) -> bool:
+        """Insert a point at the midpoint of the longest edge of the selected polygon."""
+        for uid in self._selected_uids:
+            s = self._shape_by_uid(uid)
+            if s and not s.locked and s.shape_type in ("polygon", "linestrip") and len(s.points) >= 2:
+                n = len(s.points)
+                closed = s.shape_type == "polygon"
+                limit = n if closed else n - 1
+                best_i, best_len = 0, -1.0
+                for i in range(limit):
+                    p1, p2 = s.points[i], s.points[(i + 1) % n]
+                    d = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                    if d > best_len:
+                        best_len = d
+                        best_i = i
+                p1, p2 = s.points[best_i], s.points[(best_i + 1) % n]
+                mid = [round((p1[0] + p2[0]) / 2.0, 2), round((p1[1] + p2[1]) / 2.0, 2)]
+                s.points.insert(best_i + 1, mid)
+                self.shapes_changed.emit(f"Add polygon vertex ({len(s.points)} pts)")
+                self.viewport().update()
+                return True
+        return False
+
+    def remove_point_from_selected(self, vertex_idx: Optional[int] = None) -> bool:
+        """Remove a vertex from the selected polygon (defaults to last vertex; keeps >= 3 pts)."""
+        for uid in self._selected_uids:
+            s = self._shape_by_uid(uid)
+            min_pts = 3 if (s and s.shape_type == "polygon") else 2
+            if s and not s.locked and s.shape_type in ("polygon", "linestrip") and len(s.points) > min_pts:
+                idx = vertex_idx if (vertex_idx is not None and 0 <= vertex_idx < len(s.points)) else (len(s.points) - 1)
+                s.points.pop(idx)
+                self.shapes_changed.emit(f"Remove polygon vertex ({len(s.points)} pts)")
+                self.viewport().update()
+                return True
+        return False
+
     def _hit_test_shape(self, scene_pos: QPointF) -> Optional[Shape]:
         tol = 7.0 / max(0.25, self.current_zoom())
         for s in reversed(self._shapes):
@@ -392,6 +457,32 @@ class AnnotationCanvas(QGraphicsView):
                     self.viewport().update()
                 event.accept()
                 return
+            # Right-click context menu on a selected polygon vertex/edge
+            if self._tool == "select":
+                v_hit = self._hit_test_vertex(scene_pos)
+                e_hit = None if v_hit else self._hit_test_edge(scene_pos)
+                if v_hit or e_hit:
+                    menu = QMenu(self)
+                    if v_hit:
+                        uid, vidx = v_hit
+                        s = self._shape_by_uid(uid)
+                        min_pts = 3 if (s and s.shape_type == "polygon") else 2
+                        act_rm = menu.addAction(f"Remove Vertex #{vidx + 1}")
+                        act_rm.setEnabled(bool(s and len(s.points) > min_pts))
+                        act_rm.triggered.connect(lambda _=False, i=vidx: self.remove_point_from_selected(i))
+                    if e_hit:
+                        uid, ins_idx, px, py = e_hit
+                        act_add = menu.addAction("Add Vertex Here")
+                        def _insert():
+                            s = self._shape_by_uid(uid)
+                            if s and not s.locked:
+                                s.points.insert(ins_idx, [px, py])
+                                self.shapes_changed.emit(f"Add polygon vertex ({len(s.points)} pts)")
+                                self.viewport().update()
+                        act_add.triggered.connect(_insert)
+                    menu.exec(event.globalPosition().toPoint())
+                    event.accept()
+                    return
             super().mousePressEvent(event)
             return
 
@@ -402,11 +493,32 @@ class AnnotationCanvas(QGraphicsView):
         if self._tool == "select":
             v_hit = self._hit_test_vertex(scene_pos)
             if v_hit:
+                # Shift+Click removes vertex directly (when polygon has > 3 pts)
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    uid, vidx = v_hit
+                    self._selected_uids = {uid}
+                    if self.remove_point_from_selected(vidx):
+                        event.accept()
+                        return
                 self._dragging_vertex = v_hit
                 self._drag_last = scene_pos
                 self._drag_modified = False
                 event.accept()
                 return
+
+            # Click on edge of a selected polygon -> insert new vertex!
+            e_hit = self._hit_test_edge(scene_pos)
+            if e_hit:
+                uid, ins_idx, px, py = e_hit
+                s = self._shape_by_uid(uid)
+                if s and not s.locked:
+                    s.points.insert(ins_idx, [px, py])
+                    self._dragging_vertex = (uid, ins_idx)
+                    self._drag_modified = True
+                    self.shapes_changed.emit(f"Add polygon vertex ({len(s.points)} pts)")
+                    self.viewport().update()
+                    event.accept()
+                    return
 
             s_hit = self._hit_test_shape(scene_pos)
             if s_hit:
@@ -517,6 +629,10 @@ class AnnotationCanvas(QGraphicsView):
             return
 
         if self._tool == "select":
+            e_hit = self._hit_test_edge(scene_pos)
+            if e_hit != self._hovered_edge:
+                self._hovered_edge = e_hit
+                self.viewport().update()
             hit = self._hit_test_shape(scene_pos)
             new_uid = hit.uid if hit else ""
             if new_uid != self._hovered_uid:
@@ -524,6 +640,7 @@ class AnnotationCanvas(QGraphicsView):
                 self.shape_hovered.emit(hit)
                 self.viewport().update()
         else:
+            self._hovered_edge = None
             self._snapped_pt(scene_pos)
             self.viewport().update()
 
@@ -772,6 +889,27 @@ class AnnotationCanvas(QGraphicsView):
                 painter.drawEllipse(QPointF(sx, sy), sr, sr)
             else:
                 painter.drawRect(QRectF(sx - sr, sy - sr, sr * 2, sr * 2))
+
+        # 5b. Hovered polygon edge '+' insert indicator
+        if self._hovered_edge and self._tool == "select":
+            _, _, ex, ey = self._hovered_edge
+            er = 6.0 * inv_z
+            painter.setPen(QPen(QColor("#10B981"), 2.0 * inv_z))
+            painter.setBrush(QBrush(QColor(16, 185, 129, 210)))
+            painter.drawEllipse(QPointF(ex, ey), er, er)
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.6 * inv_z))
+            painter.drawLine(QPointF(ex - er * 0.55, ey), QPointF(ex + er * 0.55, ey))
+            painter.drawLine(QPointF(ex, ey - er * 0.55), QPointF(ex, ey + er * 0.55))
+
+        # 5c. Infinite crosshairs in Rectangle drawing mode (from AnnotationEditorPro)
+        if self._tool == "rectangle":
+            cross_pen = QPen(QColor("#FF6600"), 1, Qt.PenStyle.DashLine)
+            cross_pen.setCosmetic(True)
+            painter.setPen(cross_pen)
+            vis = self.mapToScene(self.viewport().rect()).boundingRect()
+            cx, cy = self._cursor_scene.x(), self._cursor_scene.y()
+            painter.drawLine(QPointF(vis.left(), cy), QPointF(vis.right(), cy))
+            painter.drawLine(QPointF(cx, vis.top()), QPointF(cx, vis.bottom()))
 
         # 6. Smart Cursor magnifier loupe (drawn in viewport coords)
         if self.loupe_enabled and self._pixmap and not self._pixmap.isNull():

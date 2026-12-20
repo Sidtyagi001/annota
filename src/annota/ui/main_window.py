@@ -52,12 +52,26 @@ from annota.core.models import (
     ProjectConfig,
     Shape,
 )
+from annota.core.pro_tools import (
+    apply_label_to_matching_entries,
+    check_continuity,
+    copy_shapes_to_entries,
+    delete_matching_from_entries,
+    merge_dataset_folders,
+    segregate_dataset,
+    validate_labels_allowlist,
+)
 from annota.core.safety import BackupStore, ExternalModificationError
 from annota.core.settings import AppSettings
 from annota.core.undo import UndoCommand, UndoStack
 from annota.ui.canvas import AnnotationCanvas
 from annota.ui.command_palette import CommandPalette
-from annota.ui.dialogs import ExportFormatDialog, TimeMachineDialog
+from annota.ui.dialogs import (
+    ExportFormatDialog,
+    LabelPickerDialog,
+    MotionQualityDialog,
+    TimeMachineDialog,
+)
 from annota.ui.filmstrip import FilmstripBar
 from annota.ui.icons import make_icon, make_pixmap
 from annota.ui.inspector import InspectorPanel
@@ -104,6 +118,8 @@ class MainWindow(QMainWindow):
         self.current_doc: Optional[AnnotationDoc] = None
         self.dirty = False
         self._last_health_score: Optional[int] = None
+        self._clipboard_shapes: list[Shape] = []
+        self._last_deleted_frames: list[str] = []
 
         # Mode widgets registry (populated by M3-M5 modules too)
         self._mode_widgets: dict[str, QWidget] = {}
@@ -329,6 +345,9 @@ class MainWindow(QMainWindow):
         self.inspector.layer_selected.connect(lambda uid: self.canvas.select_uids([uid]))
         self.inspector.boolean_action.connect(self._on_boolean_action)
         self.inspector.status_button_clicked.connect(self._on_status_button)
+        self.inspector.polygon_point_action.connect(self._on_polygon_point_action)
+        self.inspector.view_toggle.connect(self._on_view_toggle)
+        self.inspector.pro_action.connect(self._on_pro_action)
         mid.addWidget(self.inspector)
 
         ann_v.addLayout(mid, 1)
@@ -434,6 +453,9 @@ class MainWindow(QMainWindow):
             ("G", lambda: self.btn_ghost.toggle()),
             ("0", self.canvas.fit_to_view),
             ("Delete", self.delete_selected_shapes),
+            ("Ctrl+C", self.copy_selected_shapes),
+            ("Ctrl+V", self.paste_shapes),
+            ("Ctrl+E", self.edit_selected_label_dialog),
             ("?", lambda: ShortcutCheatSheet(self).exec()),
             ("F1", lambda: QuickTourDialog(self).exec()),
         ]
@@ -945,6 +967,204 @@ class MainWindow(QMainWindow):
         desc = self.undo_stack.undo()
         if desc:
             self.st_msg.setText(f"Undo: {desc}")
+
+    # ------------------------------------------------------------------
+    # Polygon point add/remove + AnnotationEditorPro ported tools
+    # ------------------------------------------------------------------
+
+    def _on_polygon_point_action(self, action: str) -> None:
+        if action == "add":
+            ok = self.canvas.add_point_to_selected()
+            if not ok:
+                self.st_msg.setText("Select a polygon first (or click directly on any edge)")
+        elif action == "remove":
+            ok = self.canvas.remove_point_from_selected()
+            if not ok:
+                self.st_msg.setText("Select a polygon with >3 points (or Shift+Click / Right-Click vertex)")
+
+    def _on_view_toggle(self, key: str, enabled: bool) -> None:
+        if key == "show_labels":
+            self.canvas.show_labels = enabled
+            self.canvas.viewport().update()
+        elif key == "show_all" and self.current_doc is not None:
+            for s in self.current_doc.shapes:
+                s.visible = enabled
+            self.canvas.viewport().update()
+            self.inspector.set_shapes(self.current_doc.shapes, self.canvas.selected_uids())
+
+    def copy_selected_shapes(self) -> None:
+        if self.current_doc is None:
+            return
+        sel = set(self.canvas.selected_uids())
+        chosen = [s.clone(new_id=True) for s in self.current_doc.shapes if s.uid in sel]
+        if not chosen:
+            self.st_msg.setText("Select shape(s) first to copy")
+            return
+        self._clipboard_shapes = chosen
+        self.st_msg.setText(f"Copied {len(chosen)} shape(s) to clipboard")
+
+    def paste_shapes(self) -> None:
+        if self.current_doc is None or not self._clipboard_shapes:
+            self.st_msg.setText("Clipboard is empty")
+            return
+        before = [s.clone() for s in self.current_doc.shapes]
+        pasted = [s.clone(new_id=True) for s in self._clipboard_shapes]
+        after = before + pasted
+        self._push_shapes_snapshot(f"Paste {len(pasted)} shape(s)", before, after)
+        self.canvas.select_uids([s.uid for s in pasted])
+
+    def edit_selected_label_dialog(self) -> None:
+        if self.current_doc is None or not self.canvas.selected_uids():
+            self.st_msg.setText("Select a shape first, then press Ctrl+E")
+            return
+        existing = [lb.name for lb in self.project_cfg.labels]
+        dlg = LabelPickerDialog(existing, "Change Label", self)
+        if dlg.exec() and dlg.get_label():
+            new_lb = dlg.get_label()
+            self._on_label_added(new_lb)
+            self._on_label_selected(new_lb)
+
+    def _selected_shapes_list(self) -> list[Shape]:
+        if self.current_doc is None:
+            return []
+        sel = set(self.canvas.selected_uids())
+        return [s.clone() for s in self.current_doc.shapes if s.uid in sel]
+
+    def _on_pro_action(self, action: str) -> None:
+        pad = float(self.inspector.spin_pad.value())
+        if action == "copy_sel":
+            self.copy_selected_shapes()
+            return
+        if action == "paste_sel":
+            self.paste_shapes()
+            return
+        if not self.dataset_root or not self.entries:
+            self.st_msg.setText("Open a dataset folder first")
+            return
+
+        if action == "organize":
+            box = QMessageBox(self)
+            box.setWindowTitle("Organize Dataset")
+            box.setText("Choose a dataset organization operation:")
+            box.setInformativeText(
+                "MERGE: Move files from Images/Jsons subfolders up to parent.\n"
+                "SEGREGATE: Separate files into Images/ and Jsons/ subfolders."
+            )
+            btn_merge = box.addButton("MERGE", QMessageBox.ButtonRole.ActionRole)
+            btn_seg = box.addButton("SEGREGATE", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is btn_merge:
+                n = merge_dataset_folders(self.dataset_root)
+                QMessageBox.information(self, "Merge Complete", f"Moved {n} file(s) back to parent folders.")
+                self.open_folder(self.dataset_root)
+            elif box.clickedButton() is btn_seg:
+                n = segregate_dataset(self.dataset_root)
+                QMessageBox.information(self, "Segregate Complete", f"Moved {n} file(s) into Images/ & Jsons/ folders.")
+                self.open_folder(self.dataset_root)
+            return
+
+        if action == "validate_txt":
+            fp, _ = QFileDialog.getOpenFileName(self, "Select Allowed Labels TXT", "", "Text Files (*.txt)")
+            if not fp:
+                return
+            allowed = {line.strip() for line in Path(fp).read_text(encoding="utf-8").splitlines() if line.strip()}
+            findings = validate_labels_allowlist(self.entries, allowed)
+            msg = f"Checked {len(self.entries)} frames against {len(allowed)} allowed labels.\n\n"
+            msg += "\n".join(findings[:40]) if findings else "All labels are valid!"
+            QMessageBox.information(self, "Label Allowlist Validation", msg)
+            return
+
+        if action == "motion_qc":
+            MotionQualityDialog(self.entries, parent=self).exec()
+            return
+
+        if self.dirty:
+            self.save_current(show_status=False)
+
+        sel_shapes = self._selected_shapes_list()
+        if action in ("copy_all", "copy_upcoming", "del_all", "del_upcoming", "apply_label_all", "continuity", "restore_deleted") and not sel_shapes:
+            self.st_msg.setText(f"Select shape(s) first to run {action}")
+            return
+
+        if action == "copy_all":
+            others = [e for i, e in enumerate(self.entries) if i != self.current_idx]
+            cnt, _ = copy_shapes_to_entries(others, sel_shapes, pad=pad, backup_store=self.backups, base_dir=self.dataset_root)
+            self.st_msg.setText(f"Copied to {cnt} frame(s)")
+            self._rescan_dataset()
+        elif action == "copy_upcoming":
+            upcoming = self.entries[self.current_idx + 1:]
+            cnt, _ = copy_shapes_to_entries(upcoming, sel_shapes, pad=pad, backup_store=self.backups, base_dir=self.dataset_root)
+            self.st_msg.setText(f"Copied to {cnt} upcoming frame(s)")
+            self._rescan_dataset()
+        elif action == "del_all":
+            cnt, deleted = delete_matching_from_entries(self.entries, sel_shapes, pad=pad, backup_store=self.backups, base_dir=self.dataset_root)
+            self._last_deleted_frames = deleted
+            self.st_msg.setText(f"Deleted matching shapes from {cnt} frame(s)")
+            self._rescan_dataset()
+        elif action == "del_upcoming":
+            upcoming = self.entries[self.current_idx + 1:]
+            cnt, deleted = delete_matching_from_entries(upcoming, sel_shapes, pad=pad, backup_store=self.backups, base_dir=self.dataset_root)
+            self._last_deleted_frames = deleted
+            self.st_msg.setText(f"Deleted matching shapes from {cnt} upcoming frame(s)")
+            self._rescan_dataset()
+        elif action == "restore_deleted":
+            if not self._last_deleted_frames:
+                self.st_msg.setText("No recently deleted frames to restore to")
+                return
+            targets = [e for e in self.entries if e.rel_path in set(self._last_deleted_frames)]
+            cnt, _ = copy_shapes_to_entries(targets, sel_shapes, pad=pad, backup_store=self.backups, base_dir=self.dataset_root)
+            self.st_msg.setText(f"Restored to {cnt} frame(s)")
+            self._rescan_dataset()
+        elif action == "apply_label_all":
+            existing = [lb.name for lb in self.project_cfg.labels]
+            dlg = LabelPickerDialog(existing, "Apply Label to All Matching Shapes", self)
+            if not dlg.exec() or not dlg.get_label():
+                return
+            new_lb = dlg.get_label()
+            cnt, _ = apply_label_to_matching_entries(
+                self.entries, sel_shapes[0], sel_shapes[0].label, new_lb,
+                pad=pad, backup_store=self.backups, base_dir=self.dataset_root,
+            )
+            self._on_label_added(new_lb)
+            self.st_msg.setText(f"Applied label '{new_lb}' across {cnt} frame(s)")
+            self._rescan_dataset()
+        elif action == "continuity":
+            cur_dir = Path(self.entries[self.current_idx].rel_path).parent
+            same_dir = [e for e in self.entries if Path(e.rel_path).parent == cur_dir]
+            rep = check_continuity(same_dir, sel_shapes, pad=pad)
+            box = QMessageBox(self)
+            box.setWindowTitle("Continuity Check")
+            box.setText(
+                f"Frames checked: {rep.frames_checked}\n"
+                f"Missing in: {len(rep.missing_all)} frame(s)\n"
+                f"Internal gaps: {len(rep.gaps)}\n"
+                f"Needs review: {len(rep.review)}"
+            )
+            details = [f"MISSING {k}" for k in rep.missing_all] + [f"REVIEW {r}" for r in rep.review]
+            if details:
+                box.setDetailedText("\n".join(details[:80]))
+            if not rep.missing_all:
+                box.exec()
+                return
+            btn_gaps = box.addButton(f"Paste Gaps Only ({len(rep.gaps)})", QMessageBox.ButtonRole.AcceptRole) if rep.gaps else None
+            btn_all = box.addButton(f"Paste All Missing ({len(rep.missing_all)})", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            chosen = None
+            if box.clickedButton() is btn_all:
+                chosen = rep.missing_all
+            elif btn_gaps is not None and box.clickedButton() is btn_gaps:
+                chosen = rep.gaps
+            if chosen:
+                lookup = {e.rel_path: e for e in same_dir}
+                total_upd = 0
+                for rel, shs in chosen.items():
+                    if rel in lookup:
+                        c, _ = copy_shapes_to_entries([lookup[rel]], shs, pad=pad, backup_store=self.backups, base_dir=self.dataset_root)
+                        total_upd += c
+                self.st_msg.setText(f"Continuity paste updated {total_upd} frame(s)")
+                self._rescan_dataset()
 
     def redo(self) -> None:
         desc = self.undo_stack.redo()

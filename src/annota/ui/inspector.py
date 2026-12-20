@@ -7,6 +7,7 @@ from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -46,6 +48,9 @@ class InspectorPanel(QFrame):
     layer_visibility_toggled = Signal(str)
     boolean_action = Signal(str)  # union, subtract, intersect, xor, smooth, simplify, hull, bbox, expand, shrink, merge_overlaps, fill_gaps, rect_to_poly, flip_x
     status_button_clicked = Signal(str)  # done, flagged, rejected
+    polygon_point_action = Signal(str)  # add, remove
+    view_toggle = Signal(str, bool)  # show_labels, show_all
+    pro_action = Signal(str)  # copy_sel, paste_sel, copy_all, copy_upcoming, del_all, del_upcoming, apply_label_all, continuity, restore_deleted, organize, validate_txt, motion_qc
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -124,9 +129,82 @@ class InspectorPanel(QFrame):
         layout.addLayout(ly_hdr_row)
 
         self.layer_list = QListWidget()
-        self.layer_list.setMaximumHeight(180)
+        self.layer_list.setMaximumHeight(160)
         self.layer_list.itemClicked.connect(self._on_layer_clicked)
         layout.addWidget(self.layer_list)
+
+        # --- Polygon Point Add / Remove + View Toggles ---
+        pt_row = QHBoxLayout()
+        pt_row.setSpacing(4)
+        self.btn_add_pt = QPushButton("+ Add Point")
+        self.btn_add_pt.setToolTip("Insert a vertex on the longest edge (or click any edge directly)")
+        self.btn_add_pt.setStyleSheet("padding: 4px 6px; font-size: 11px;")
+        self.btn_add_pt.clicked.connect(lambda: self.polygon_point_action.emit("add"))
+        self.btn_rm_pt = QPushButton("− Remove Point")
+        self.btn_rm_pt.setToolTip("Remove last vertex (or Shift+Click / Right-Click any vertex)")
+        self.btn_rm_pt.setStyleSheet("padding: 4px 6px; font-size: 11px;")
+        self.btn_rm_pt.clicked.connect(lambda: self.polygon_point_action.emit("remove"))
+        pt_row.addWidget(self.btn_add_pt)
+        pt_row.addWidget(self.btn_rm_pt)
+        layout.addLayout(pt_row)
+
+        vt_row = QHBoxLayout()
+        self.chk_show_labels = QCheckBox("Labels")
+        self.chk_show_labels.setChecked(True)
+        self.chk_show_labels.toggled.connect(lambda v: self.view_toggle.emit("show_labels", v))
+        self.chk_show_all = QCheckBox("Annotations")
+        self.chk_show_all.setChecked(True)
+        self.chk_show_all.toggled.connect(lambda v: self.view_toggle.emit("show_all", v))
+        vt_row.addWidget(self.chk_show_labels)
+        vt_row.addWidget(self.chk_show_all)
+        layout.addLayout(vt_row)
+
+        # --- Pro Frame-Ops (ported from AnnotationEditorPro) ---
+        pro_hdr = QLabel("FRAME BATCH & TOOLS")
+        pro_hdr.setObjectName("SectionTitle")
+        layout.addWidget(pro_hdr)
+
+        pro_card = QFrame()
+        pro_card.setObjectName("Card")
+        pro_v = QVBoxLayout(pro_card)
+        pro_v.setContentsMargins(6, 6, 6, 6)
+        pro_v.setSpacing(5)
+
+        pad_row = QHBoxLayout()
+        pad_lbl = QLabel("Match Pad:")
+        pad_lbl.setObjectName("Secondary")
+        self.spin_pad = QSpinBox()
+        self.spin_pad.setRange(0, 100)
+        self.spin_pad.setValue(10)
+        self.spin_pad.setSuffix(" px")
+        pad_row.addWidget(pad_lbl)
+        pad_row.addWidget(self.spin_pad)
+        pro_v.addLayout(pad_row)
+
+        pro_grid = QGridLayout()
+        pro_grid.setSpacing(4)
+        pro_btns = [
+            ("Copy (Ctrl+C)", "copy_sel"),
+            ("Paste (Ctrl+V)", "paste_sel"),
+            ("Copy→All", "copy_all"),
+            ("Copy→Next", "copy_upcoming"),
+            ("Del→All", "del_all"),
+            ("Del→Next", "del_upcoming"),
+            ("Label→All", "apply_label_all"),
+            ("Continuity", "continuity"),
+            ("Organize", "organize"),
+            ("TXT Check", "validate_txt"),
+            ("Motion QC", "motion_qc"),
+            ("Restore Del", "restore_deleted"),
+        ]
+        for idx, (txt, key) in enumerate(pro_btns):
+            b = QPushButton(txt)
+            b.setStyleSheet("padding: 4px 4px; font-size: 11px;")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self.pro_action.emit(k))
+            pro_grid.addWidget(b, idx // 2, idx % 2)
+        pro_v.addLayout(pro_grid)
+        layout.addWidget(pro_card)
 
         # --- Boolean & Geometry Toolkit ---
         bt_hdr = QLabel("BOOLEAN & GEOMETRY")
