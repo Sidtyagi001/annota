@@ -89,7 +89,7 @@
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/annota.git
+git clone https://github.com/Sidtyagi001/annota.git
 cd annota
 ```
 
