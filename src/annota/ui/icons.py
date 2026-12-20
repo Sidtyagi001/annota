@@ -50,3 +50,11 @@ def make_icon(name: str, color: str = "#CBD5E1", size: int = 20) -> QIcon:
 
 def make_pixmap(name: str, color: str = "#3B82F6", size: int = 24) -> QPixmap:
     return make_icon(name, color=color, size=size).pixmap(size, size)
+
+
+def make_app_icon(color: str = "#3B82F6") -> QIcon:
+    """Build a multi-resolution ANNOTA application icon for window titlebar & taskbar."""
+    icon = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(make_pixmap("logo", color=color, size=sz))
+    return icon

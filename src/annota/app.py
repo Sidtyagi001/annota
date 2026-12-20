@@ -38,14 +38,27 @@ def _install_crash_hook(window_ref: list[Optional[MainWindow]]) -> None:
 
 
 def launch_app(initial_folder: Optional[Path] = None) -> int:
+    # Ensure Windows taskbar displays our custom icon instead of python.exe's icon
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("annota.studio.app")
+        except Exception:
+            pass
+
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("ANNOTA")
     app.setOrganizationName("ANNOTA")
+
+    from annota.ui.icons import make_app_icon
+    app_icon = make_app_icon("#3B82F6")
+    app.setWindowIcon(app_icon)
 
     window_ref: list[Optional[MainWindow]] = [None]
     _install_crash_hook(window_ref)
 
     win = MainWindow(initial_folder=initial_folder)
+    win.setWindowIcon(app_icon)
     window_ref[0] = win
     win.show()
     return app.exec()

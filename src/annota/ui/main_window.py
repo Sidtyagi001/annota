@@ -73,7 +73,7 @@ from annota.ui.dialogs import (
     TimeMachineDialog,
 )
 from annota.ui.filmstrip import FilmstripBar
-from annota.ui.icons import make_icon, make_pixmap
+from annota.ui.icons import make_app_icon, make_icon, make_pixmap
 from annota.ui.inspector import InspectorPanel
 from annota.ui.modes.batch_mode import BatchModeWidget
 from annota.ui.modes.explorer_mode import ExplorerModeWidget
@@ -101,6 +101,7 @@ class MainWindow(QMainWindow):
     def __init__(self, initial_folder: Optional[Path] = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("ANNOTA — Computer Vision Annotation Studio")
+        self.setWindowIcon(make_app_icon("#3B82F6"))
         self.resize(1420, 880)
         self.setAcceptDrops(True)
 
